@@ -4,9 +4,28 @@ const config = require('./config');
 
 const pool = new Pool({ connectionString: config.databaseUrl, max: 5 });
 
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  })[char]);
+}
+
+function isSafeUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 function render(links) {
   const items = links
-    .map((l) => `<li><a href="${l.url}">${l.url}</a><p>${l.note}</p><time>${l.created_at.toISOString()}</time></li>`)
+    .map((l) => `<li><a href="${isSafeUrl(l.url) ? escapeHtml(l.url) : "#"}">${escapeHtml(l.url)}</a><p>${escapeHtml(l.note)}</p><time>${l.created_at.toISOString()}</time></li>`)
     .join('\n');
   return `<!doctype html>
 <html lang="en">
@@ -76,9 +95,9 @@ const server = http.createServer(async (req, res) => {
       const form = await readBody(req);
       const url = (form.get('url') || '').trim();
       const note = (form.get('note') || '').trim();
-      if (!url) {
+      if (!isSafeUrl(url)) {
         res.writeHead(400, { 'content-type': 'text/plain' });
-        return res.end('A link needs a URL.');
+        return res.end('A valid HTTP or HTTPS URL is required.');
       }
       await addLink(url, note);
       res.writeHead(303, { location: '/' });

@@ -111,16 +111,18 @@ function createApp(pool, appConfig = config) {
 
   const server = http.createServer(async (req, res) => {
     try {
-      if (req.method === 'GET' && req.url === '/healthz') {
+      const { pathname } = new URL(req.url || '/', 'http://localhost');
+
+      if (req.method === 'GET' && pathname === '/healthz') {
         res.writeHead(200, { 'content-type': 'text/plain' });
         return res.end('ok');
       }
-      if (req.method === 'GET' && req.url === '/') {
+      if (req.method === 'GET' && pathname === '/') {
         const links = await listLinks();
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         return res.end(render(links));
       }
-      if (req.method === 'POST' && req.url === '/links') {
+      if (req.method === 'POST' && pathname === '/links') {
         const form = await readBody(req);
         const url = (form.get('url') || '').trim();
         const note = (form.get('note') || '').trim();

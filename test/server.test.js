@@ -165,3 +165,51 @@ test('HTTP endpoints enforce validation, newest-first ordering, 20-link cap, and
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('HTTP routing matches parsed URL pathname with query parameters and preserves 404/method checks', async () => {
+  const pool = new FakePool();
+  const { server } = createApp(pool, { host: '127.0.0.1', port: 0, pageSize: 20 });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  try {
+    const postWithQuery = await request(
+      port,
+      'POST',
+      '/links?utm_source=chatgpt.com',
+      'url=https%3A%2F%2Fexample.com%2Fquery&note=Works',
+    );
+    assert.equal(postWithQuery.status, 303);
+    assert.equal(postWithQuery.headers.location, '/');
+
+    const root = await request(port, 'GET', '/');
+    assert.equal(root.status, 200);
+    assert.match(root.headers['content-type'], /^text\/html/);
+    assert.equal(root.body.includes('https://example.com/query'), true);
+
+    const rootWithQuery = await request(port, 'GET', '/?utm_source=chatgpt.com');
+    assert.equal(rootWithQuery.status, 200);
+    assert.match(rootWithQuery.headers['content-type'], /^text\/html/);
+    assert.equal(rootWithQuery.body, root.body);
+
+    const healthWithQuery = await request(port, 'GET', '/healthz?check=1');
+    assert.equal(healthWithQuery.status, 200);
+    assert.equal(healthWithQuery.body, 'ok');
+
+    for (const [method, reqPath] of [
+      ['GET', '/unknown'],
+      ['GET', '/unknown?utm_source=chatgpt.com'],
+      ['POST', '/'],
+      ['POST', '/?utm_source=chatgpt.com'],
+      ['GET', '/links'],
+      ['POST', '/healthz?check=1'],
+    ]) {
+      const res = await request(port, method, reqPath);
+      assert.equal(res.status, 404, `${method} ${reqPath} should return 404`);
+      assert.equal(res.body, 'Not found');
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

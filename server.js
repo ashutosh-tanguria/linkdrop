@@ -1,8 +1,10 @@
+const fs = require('node:fs');
 const http = require('node:http');
+const path = require('node:path');
 const { Pool } = require('pg');
 const config = require('./config');
 
-const pool = new Pool({ connectionString: config.databaseUrl, max: 5 });
+const SCHEMA_SQL = fs.readFileSync(path.join(__dirname, 'db', 'schema.sql'), 'utf8');
 
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (char) => ({
@@ -10,7 +12,7 @@ function escapeHtml(value) {
     '<': '&lt;',
     '>': '&gt;',
     '"': '&quot;',
-    "'": '&#39;'
+    "'": '&#39;',
   })[char]);
 }
 
@@ -25,7 +27,7 @@ function isSafeUrl(value) {
 
 function render(links) {
   const items = links
-    .map((l) => `<li><a href="${isSafeUrl(l.url) ? escapeHtml(l.url) : "#"}">${escapeHtml(l.url)}</a><p>${escapeHtml(l.note)}</p><time>${l.created_at.toISOString()}</time></li>`)
+    .map((l) => `<li><a href="${isSafeUrl(l.url) ? escapeHtml(l.url) : '#'}">${escapeHtml(l.url)}</a><p>${escapeHtml(l.note)}</p><time>${l.created_at.toISOString()}</time></li>`)
     .join('\n');
   return `<!doctype html>
 <html lang="en">
@@ -56,66 +58,111 @@ ${items}
 </html>`;
 }
 
-async function listLinks() {
-  const { rows } = await pool.query(
-    'SELECT url, note, created_at FROM links ORDER BY created_at DESC, id DESC LIMIT $1',
-    [config.pageSize],
-  );
-  return rows;
-}
-
-async function addLink(url, note) {
-  await pool.query('INSERT INTO links (url, note) VALUES ($1, $2)', [url, note]);
-}
-
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let body = '';
+    let tooLarge = false;
     req.on('data', (chunk) => {
+      if (tooLarge) return;
       body += chunk;
-      if (body.length > 10_000) req.destroy();
+      if (body.length > 10_000) {
+        tooLarge = true;
+        const err = new Error('Request body too large.');
+        err.statusCode = 413;
+        req.destroy();
+        reject(err);
+      }
     });
-    req.on('end', () => resolve(new URLSearchParams(body)));
-    req.on('error', reject);
+    req.on('end', () => {
+      if (!tooLarge) resolve(new URLSearchParams(body));
+    });
+    req.on('error', (err) => {
+      if (!tooLarge) reject(err);
+    });
   });
 }
 
-const server = http.createServer(async (req, res) => {
-  try {
-    if (req.method === 'GET' && req.url === '/healthz') {
-      res.writeHead(200, { 'content-type': 'text/plain' });
-      return res.end('ok');
+function createApp(pool, appConfig = config) {
+  let schemaReadyPromise = null;
+
+  function ensureSchema() {
+    if (!schemaReadyPromise) {
+      schemaReadyPromise = pool.query(SCHEMA_SQL).catch((err) => {
+        schemaReadyPromise = null;
+        throw err;
+      });
     }
-    if (req.method === 'GET' && req.url === '/') {
-      const links = await listLinks();
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      return res.end(render(links));
-    }
-    if (req.method === 'POST' && req.url === '/links') {
-      const form = await readBody(req);
-      const url = (form.get('url') || '').trim();
-      const note = (form.get('note') || '').trim();
-      if (!isSafeUrl(url)) {
-        res.writeHead(400, { 'content-type': 'text/plain' });
-        return res.end('A valid HTTP or HTTPS URL is required.');
-      }
-      await addLink(url, note);
-      res.writeHead(303, { location: '/' });
-      return res.end();
-    }
-    res.writeHead(404, { 'content-type': 'text/plain' });
-    res.end('Not found');
-  } catch (err) {
-    console.error(err);
-    res.writeHead(500, { 'content-type': 'text/plain' });
-    res.end('Something went wrong.');
+    return schemaReadyPromise;
   }
-});
 
-server.listen(config.port, config.host, () => {
-  console.log(`linkdrop listening on http://${config.host}:${config.port}`);
-});
+  async function listLinks() {
+    await ensureSchema();
+    const { rows } = await pool.query(
+      'SELECT url, note, created_at FROM links ORDER BY created_at DESC, id DESC LIMIT $1',
+      [appConfig.pageSize],
+    );
+    return rows;
+  }
 
-process.on('SIGTERM', () => {
-  server.close(() => pool.end().then(() => process.exit(0)));
-});
+  async function addLink(url, note) {
+    await ensureSchema();
+    await pool.query('INSERT INTO links (url, note) VALUES ($1, $2)', [url, note]);
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (req.method === 'GET' && req.url === '/healthz') {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        return res.end('ok');
+      }
+      if (req.method === 'GET' && req.url === '/') {
+        const links = await listLinks();
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        return res.end(render(links));
+      }
+      if (req.method === 'POST' && req.url === '/links') {
+        const form = await readBody(req);
+        const url = (form.get('url') || '').trim();
+        const note = (form.get('note') || '').trim();
+        if (!isSafeUrl(url)) {
+          res.writeHead(400, { 'content-type': 'text/plain' });
+          return res.end('A valid HTTP or HTTPS URL is required.');
+        }
+        await addLink(url, note);
+        res.writeHead(303, { location: '/' });
+        return res.end();
+      }
+      res.writeHead(404, { 'content-type': 'text/plain' });
+      res.end('Not found');
+    } catch (err) {
+      if (err && err.statusCode === 413) {
+        res.writeHead(413, { 'content-type': 'text/plain' });
+        return res.end('Request body too large.');
+      }
+      console.error(err);
+      res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end('Something went wrong.');
+    }
+  });
+
+  return { server, ensureSchema, listLinks, addLink };
+}
+
+if (require.main === module) {
+  const pool = new Pool({ connectionString: config.databaseUrl, max: 5 });
+  const { server, ensureSchema } = createApp(pool, config);
+
+  ensureSchema().catch((err) => {
+    console.error('Deferred schema initialization failed at startup:', err.message);
+  });
+
+  server.listen(config.port, config.host, () => {
+    console.log(`linkdrop listening on http://${config.host}:${config.port}`);
+  });
+
+  process.on('SIGTERM', () => {
+    server.close(() => pool.end().then(() => process.exit(0)));
+  });
+}
+
+module.exports = { createApp, escapeHtml, isSafeUrl, render, SCHEMA_SQL };

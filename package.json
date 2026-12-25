@@ -5,7 +5,9 @@
   "description": "A tiny shared reading list on Node.js and PostgreSQL.",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "db:init": "node db/init.js",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=20"
